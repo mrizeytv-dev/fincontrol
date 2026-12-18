@@ -1,0 +1,896 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Финансы под контролем</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'] }
+        }
+      }
+    };
+  </script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <style>
+    html, body { overflow-x: hidden; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useCallback, useRef } = React;
+
+    // =========================================================================
+    // 1. ФИНАНСОВАЯ МАТЕМАТИКА В КОПЕЙКАХ
+    // =========================================================================
+    const toKopecks = (val) => {
+      if (typeof val === 'number') return Math.round(val * 100);
+      if (!val) return 0;
+      const cleaned = String(val).replace(/\s/g, '').replace(',', '.');
+      const num = parseFloat(cleaned);
+      return Number.isFinite(num) ? Math.round(num * 100) : 0;
+    };
+    const fromKopecks = (kop) => (kop || 0) / 100;
+    const fmtMoney = (kop, showSign = false) => {
+      const n = fromKopecks(kop);
+      const formatted = new Intl.NumberFormat('ru-RU', {
+        style: 'currency', currency: 'RUB', minimumFractionDigits: 0, maximumFractionDigits: 2
+      }).format(Math.abs(n));
+      if (n < 0) return `−${formatted}`;
+      if (showSign && n > 0) return `+${formatted}`;
+      return formatted;
+    };
+    const uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const todayISO = () => new Date().toISOString().slice(0, 10);
+    const addMonthsISO = (dateStr, months) => {
+      const d = new Date((dateStr || todayISO()) + 'T12:00:00');
+      const targetDay = d.getDate();
+      d.setMonth(d.getMonth() + months);
+      if (d.getDate() < targetDay) d.setDate(0);
+      return d.toISOString().slice(0, 10);
+    };
+    const monthsDiff = (d1, d2) => {
+      const a = new Date((d1 || todayISO()) + 'T12:00:00');
+      const b = new Date((d2 || todayISO()) + 'T12:00:00');
+      return Math.max(1, (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth()));
+    };
+    const formatDateRU = (iso) => {
+      if (!iso) return '—';
+      const [y, m, d] = iso.split('-');
+      return `${d}.${m}.${y}`;
+    };
+
+    const calculateLoanSchedule = ({
+      principalKop, annualRate, termMonths, startDate,
+      paymentType = 'annuity', extraPaymentKop = 0, extraStartMonth = 1,
+      extraMode = 'reduce_term', extraRecurring = true
+    }) => {
+      if (principalKop <= 0 || termMonths <= 0) {
+        return { schedule: [], totalInterestKop: 0, totalPaidKop: 0, monthlyPaymentKop: 0, actualMonths: 0 };
+      }
+      const r = annualRate / 100 / 12;
+      const schedule = [];
+      let balance = principalKop;
+      let remainingMonths = termMonths;
+      let totalInterestKop = 0;
+      let totalPaidKop = 0;
+
+      const calcAnnuity = (bal, months) => {
+        if (months <= 0) return 0;
+        if (r === 0) return Math.round(bal / months);
+        const k = (r * Math.pow(1 + r, months)) / (Math.pow(1 + r, months) - 1);
+        return Math.round(bal * k);
+      };
+
+      let currentAnnuity = paymentType === 'annuity' ? calcAnnuity(balance, remainingMonths) : 0;
+      const initialMonthlyPayment = paymentType === 'annuity'
+        ? currentAnnuity
+        : Math.round(principalKop / termMonths + principalKop * r);
+
+      let month = 1;
+      while (balance > 0 && month <= termMonths + 120) {
+        const date = addMonthsISO(startDate, month);
+        const interest = Math.round(balance * r);
+        let basePrincipal = 0;
+        let regularPayment = 0;
+
+        if (paymentType === 'annuity') {
+          regularPayment = currentAnnuity;
+          basePrincipal = regularPayment - interest;
+          if (basePrincipal >= balance) {
+            basePrincipal = balance;
+            regularPayment = basePrincipal + interest;
+          }
+        } else {
+          basePrincipal = Math.round(balance / Math.max(1, remainingMonths));
+          if (basePrincipal > balance) basePrincipal = balance;
+          regularPayment = basePrincipal + interest;
+        }
+        balance -= basePrincipal;
+
+        let extra = 0;
+        if (extraPaymentKop > 0 && balance > 0) {
+          const shouldApply = extraRecurring ? month >= extraStartMonth : month === extraStartMonth;
+          if (shouldApply) {
+            extra = Math.min(extraPaymentKop, balance);
+            balance -= extra;
+            if (extraMode === 'reduce_payment' && balance > 0 && paymentType === 'annuity') {
+              currentAnnuity = calcAnnuity(balance, Math.max(1, remainingMonths - 1));
+            }
+          }
+        }
+
+        const totalPayment = regularPayment + extra;
+        totalInterestKop += interest;
+        totalPaidKop += totalPayment;
+        remainingMonths = Math.max(0, remainingMonths - 1);
+        schedule.push({ month, date, payment: totalPayment, principal: basePrincipal, interest, extra, balance: Math.max(0, balance) });
+        if (balance <= 0) break;
+        month++;
+      }
+      return { schedule, totalInterestKop, totalPaidKop, monthlyPaymentKop: initialMonthlyPayment, actualMonths: schedule.length };
+    };
+
+    const calculateSavingsProjection = ({ initialKop, monthlyAddKop, annualRate, months, capitalization = 'monthly' }) => {
+      const points = [];
+      let balance = initialKop;
+      let totalContributed = initialKop;
+      let accrued = 0;
+      for (let m = 1; m <= months; m++) {
+        if (capitalization === 'daily') {
+          balance = Math.round(balance * Math.pow(1 + annualRate / 100 / 365, 30.4167));
+        } else if (capitalization === 'monthly') {
+          balance += Math.round(balance * (annualRate / 100 / 12));
+        } else if (capitalization === 'yearly') {
+          accrued += Math.round(balance * (annualRate / 100 / 12));
+          if (m % 12 === 0) { balance += accrued; accrued = 0; }
+        } else {
+          accrued += Math.round(totalContributed * (annualRate / 100 / 12));
+        }
+        balance += monthlyAddKop;
+        totalContributed += monthlyAddKop;
+        const total = (capitalization === 'simple' || capitalization === 'yearly') ? balance + accrued : balance;
+        points.push({ label: `${m} мес.`, balance: Math.round(total / 100), contributed: Math.round(totalContributed / 100) });
+      }
+      const finalBalanceKop = (capitalization === 'simple' || capitalization === 'yearly') ? balance + accrued : balance;
+      return { finalBalanceKop, totalContributedKop: totalContributed, totalInterestKop: finalBalanceKop - totalContributed, points };
+    };
+
+    // =========================================================================
+    // 2. INDEXEDDB + WEB CRYPTO API (AES-GCM-256)
+    // =========================================================================
+    const DB_NAME = 'FinControlStaticDB';
+    const STORE_NAME = 'state';
+
+    const openDB = () => new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(STORE_NAME)) req.result.createObjectStore(STORE_NAME);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    const dbLoad = async () => {
+      try {
+        const db = await openDB();
+        return await new Promise((resolve) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get('appData');
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        });
+      } catch { return null; }
+    };
+
+    const dbSave = async (state) => {
+      try {
+        const db = await openDB();
+        db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(state, 'appData');
+      } catch {}
+    };
+
+    async function deriveKey(password, salt) {
+      const enc = new TextEncoder();
+      const km = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+        km, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+      );
+    }
+    async function encryptBackup(text, password) {
+      const enc = new TextEncoder();
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const key = await deriveKey(password, salt);
+      const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(text));
+      return JSON.stringify({ encrypted: true, version: 1, alg: 'AES-GCM-256', salt: Array.from(salt), iv: Array.from(iv), data: Array.from(new Uint8Array(cipher)) });
+    }
+    async function decryptBackup(obj, password) {
+      const key = await deriveKey(password, new Uint8Array(obj.salt));
+      const dec = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(obj.iv) }, key, new Uint8Array(obj.data));
+      return new TextDecoder().decode(dec);
+    }
+
+    // =========================================================================
+    // 3. ДАННЫЕ И ДЕМО-РЕЖИМ
+    // =========================================================================
+    const EXPENSE_CATS = [
+      'Продукты', 'Рестораны и кафе', 'Транспорт', 'Автомобиль', 'Жилье',
+      'Коммунальные услуги', 'Связь и интернет', 'Здоровье', 'Одежда',
+      'Развлечения', 'Подписки', 'Образование', 'Путешествия', 'Кредиты', 'Прочее'
+    ];
+    const INCOME_CATS = [
+      'Зарплата', 'Подработка', 'Бизнес', 'Инвестиционный доход',
+      'Проценты по вкладам', 'Подарки', 'Прочие доходы'
+    ];
+
+    const EMPTY_STATE = {
+      version: 1, isDemo: false,
+      accounts: [
+        { id: 'acc-1', name: 'Основная карта', bank: 'Мой банк', balanceKop: 0 },
+        { id: 'acc-2', name: 'Наличные', bank: 'Кошелёк', balanceKop: 0 },
+      ],
+      categories: { expense: [...EXPENSE_CATS], income: [...INCOME_CATS] },
+      transactions: [], loans: [], savings: [], budgets: [], goals: [],
+    };
+
+    const createDemoState = () => {
+      const now = new Date();
+      const ym = (off = 0) => {
+        const d = new Date(now.getFullYear(), now.getMonth() + off, 1);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      };
+      const m0 = ym(0), m1 = ym(-1), m2 = ym(-2);
+      return {
+        version: 1, isDemo: true,
+        accounts: [
+          { id: 'acc-1', name: 'Дебетовая карта', bank: 'Т-Банк', balanceKop: toKopecks(145000) },
+          { id: 'acc-2', name: 'Зарплатная карта', bank: 'Сбер', balanceKop: toKopecks(62000) },
+          { id: 'acc-3', name: 'Наличные', bank: 'Кошелёк', balanceKop: toKopecks(18500) },
+        ],
+        categories: { expense: [...EXPENSE_CATS], income: [...INCOME_CATS] },
+        transactions: [
+          { id: 't1', type: 'income', amountKop: toKopecks(165000), date: `${m0}-05`, category: 'Зарплата', accountId: 'acc-2', comment: 'Зарплата', tags: 'работа', recurring: true },
+          { id: 't2', type: 'income', amountKop: toKopecks(32000), date: `${m0}-12`, category: 'Подработка', accountId: 'acc-1', comment: 'Проект', tags: 'фриланс', recurring: false },
+          { id: 't3', type: 'expense', amountKop: toKopecks(28400), date: `${m0}-06`, category: 'Продукты', accountId: 'acc-1', comment: 'Супермаркеты', tags: '', recurring: false },
+          { id: 't4', type: 'expense', amountKop: toKopecks(45000), date: `${m0}-07`, category: 'Жилье', accountId: 'acc-2', comment: 'Аренда', tags: '', recurring: true },
+          { id: 't5', type: 'expense', amountKop: toKopecks(6800), date: `${m0}-08`, category: 'Коммунальные услуги', accountId: 'acc-2', comment: 'ЖКХ', tags: '', recurring: true },
+          { id: 't6', type: 'expense', amountKop: toKopecks(12400), date: `${m0}-10`, category: 'Рестораны и кафе', accountId: 'acc-1', comment: 'Кафе', tags: '', recurring: false },
+          { id: 't7', type: 'expense', amountKop: toKopecks(4200), date: `${m0}-11`, category: 'Подписки', accountId: 'acc-1', comment: 'Сервисы', tags: '', recurring: true },
+          { id: 't8', type: 'transfer', amountKop: toKopecks(30000), date: `${m0}-06`, category: 'Перевод', accountId: 'acc-2', toAccountId: 'acc-1', comment: 'Перевод между счетами', tags: '', recurring: false },
+          { id: 't9', type: 'income', amountKop: toKopecks(165000), date: `${m1}-05`, category: 'Зарплата', accountId: 'acc-2', comment: 'Зарплата', tags: '', recurring: true },
+          { id: 't10', type: 'expense', amountKop: toKopecks(26000), date: `${m1}-09`, category: 'Продукты', accountId: 'acc-1', comment: 'Продукты', tags: '', recurring: false },
+          { id: 't11', type: 'expense', amountKop: toKopecks(45000), date: `${m1}-07`, category: 'Жилье', accountId: 'acc-2', comment: 'Аренда', tags: '', recurring: true },
+          { id: 't12', type: 'expense', amountKop: toKopecks(7500), date: `${m1}-15`, category: 'Рестораны и кафе', accountId: 'acc-1', comment: 'Кафе', tags: '', recurring: false },
+          { id: 't13', type: 'income', amountKop: toKopecks(158000), date: `${m2}-05`, category: 'Зарплата', accountId: 'acc-2', comment: 'Зарплата', tags: '', recurring: true },
+          { id: 't14', type: 'expense', amountKop: toKopecks(85000), date: `${m2}-15`, category: 'Продукты', accountId: 'acc-1', comment: 'Расходы', tags: '', recurring: false },
+        ],
+        loans: [
+          {
+            id: 'loan-1', name: 'Автокредит', bank: 'ВТБ', initialAmountKop: toKopecks(1200000),
+            balanceKop: toKopecks(780000), annualRate: 14.9, termMonths: 48,
+            startDate: `${m2}-01`, nextPaymentDate: `${m0}-25`, paymentType: 'annuity'
+          }
+        ],
+        savings: [
+          { id: 'sav-1', name: 'Финансовая подушка', bank: 'Т-Банк', balanceKop: toKopecks(420000), annualRate: 16.5, capitalization: 'monthly' },
+          { id: 'sav-2', name: 'Вклад на отпуск', bank: 'Сбер', balanceKop: toKopecks(180000), annualRate: 18.0, capitalization: 'monthly' },
+        ],
+        budgets: [
+          { id: 'b-1', category: 'Продукты', limitKop: toKopecks(35000) },
+          { id: 'b-2', category: 'Рестораны и кафе', limitKop: toKopecks(12000) },
+          { id: 'b-3', category: 'Подписки', limitKop: toKopecks(5000) },
+        ],
+        goals: [
+          { id: 'g-1', name: 'Резервный фонд', targetKop: toKopecks(600000), currentKop: toKopecks(420000), targetDate: addMonthsISO(todayISO(), 8) },
+          { id: 'g-2', name: 'Отпуск', targetKop: toKopecks(250000), currentKop: toKopecks(180000), targetDate: addMonthsISO(todayISO(), 5) },
+        ],
+      };
+    };
+
+    // =========================================================================
+    // 4. КОМПОНЕНТЫ ГРАФИКОВ (CHART.JS)
+    // =========================================================================
+    const ChartCanvas = ({ type, data, options }) => {
+      const canvasRef = useRef(null);
+      const chartRef = useRef(null);
+      useEffect(() => {
+        if (!canvasRef.current || !window.Chart) return;
+        if (chartRef.current) chartRef.current.destroy();
+        chartRef.current = new window.Chart(canvasRef.current, { type, data, options: { responsive: true, maintainAspectRatio: false, ...options } });
+        return () => { if (chartRef.current) chartRef.current.destroy(); };
+      }, [type, data, options]);
+      return <canvas ref={canvasRef} />;
+    };
+
+    const Card = ({ children, className = '' }) => (
+      <div className={`bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl shadow-sm min-w-0 ${className}`}>{children}</div>
+    );
+    const Button = ({ children, onClick, variant = 'primary', size = 'md', type = 'button', className = '' }) => {
+      const v = {
+        primary: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+        secondary: 'bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100',
+        danger: 'bg-rose-600 hover:bg-rose-700 text-white',
+        outline: 'border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800',
+      };
+      const s = { sm: 'px-3 py-1.5 text-xs', md: 'px-4 py-2 text-sm' };
+      return <button type={type} onClick={onClick} className={`inline-flex items-center justify-center gap-2 rounded-xl font-medium transition-colors ${v[variant]} ${s[size]} ${className}`}>{children}</button>;
+    };
+    const Input = ({ label, ...props }) => (
+      <div className="flex flex-col gap-1 min-w-0">
+        {label && <label className="text-xs font-medium text-slate-500">{label}</label>}
+        <input {...props} className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-emerald-500/40" />
+      </div>
+    );
+    const Select = ({ label, children, ...props }) => (
+      <div className="flex flex-col gap-1 min-w-0">
+        {label && <label className="text-xs font-medium text-slate-500">{label}</label>}
+        <select {...props} className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-emerald-500/40">{children}</select>
+      </div>
+    );
+
+    const NAV = [
+      { id: 'dashboard', label: 'Обзор' },
+      { id: 'transactions', label: 'Операции' },
+      { id: 'loans', label: 'Кредиты' },
+      { id: 'savings', label: 'Накопления' },
+      { id: 'budgets', label: 'Бюджеты' },
+      { id: 'goals', label: 'Цели' },
+      { id: 'analytics', label: 'Аналитика' },
+      { id: 'calendar', label: 'Календарь' },
+      { id: 'privacy', label: 'Данные и защита' },
+    ];
+
+    function App() {
+      const [data, setData] = useState(EMPTY_STATE);
+      const [loaded, setLoaded] = useState(false);
+      const [tab, setTab] = useState('dashboard');
+      const [menuOpen, setMenuOpen] = useState(false);
+      const [dark, setDark] = useState(() => { try { return localStorage.getItem('fc_dark') === '1'; } catch { return false; } });
+      const [period, setPeriod] = useState('month');
+      const [toast, setToast] = useState(null);
+
+      // Формы операций
+      const [txForm, setTxForm] = useState({ type: 'expense', amount: '', date: todayISO(), category: 'Продукты', accountId: 'acc-1', toAccountId: 'acc-2', comment: '', recurring: false });
+      const [txFilter, setTxFilter] = useState('all');
+      const [txSearch, setTxSearch] = useState('');
+
+      // Кредиты
+      const [loanForm, setLoanForm] = useState({ name: '', bank: '', balance: '', rate: '15', term: '36', paymentType: 'annuity' });
+      const [extraPay, setExtraPay] = useState('10000');
+      const [extraMode, setExtraMode] = useState('reduce_term');
+
+      // Накопления и калькулятор
+      const [savForm, setSavForm] = useState({ name: '', bank: '', balance: '', rate: '16' });
+      const [calcInit, setCalcInit] = useState('100000');
+      const [calcAdd, setCalcAdd] = useState('20000');
+      const [calcRate, setCalcRate] = useState('16');
+      const [calcMonths, setCalcMonths] = useState('24');
+
+      // Бюджеты и цели
+      const [bCat, setBCat] = useState('Продукты');
+      const [bLimit, setBLimit] = useState('');
+      const [goalForm, setGoalForm] = useState({ name: '', target: '', current: '0', date: addMonthsISO(todayISO(), 12) });
+
+      // Бэкап и удаление
+      const [pass, setPass] = useState('');
+      const [wipeStep, setWipeStep] = useState(0);
+      const fileRef = useRef(null);
+
+      const notify = useCallback((text, type = 'ok') => {
+        setToast({ text, type });
+        setTimeout(() => setToast(null), 3000);
+      }, []);
+
+      useEffect(() => {
+        dbLoad().then((saved) => {
+          if (saved && saved.version) setData(saved);
+          setLoaded(true);
+        });
+      }, []);
+
+      useEffect(() => { if (loaded) dbSave(data); }, [data, loaded]);
+      useEffect(() => {
+        document.documentElement.classList.toggle('dark', dark);
+        try { localStorage.setItem('fc_dark', dark ? '1' : '0'); } catch {}
+      }, [dark]);
+
+      const metrics = useMemo(() => {
+        const accountsTotal = data.accounts.reduce((s, a) => s + a.balanceKop, 0);
+        const savingsTotal = data.savings.reduce((s, a) => s + a.balanceKop, 0);
+        const totalAssets = accountsTotal + savingsTotal;
+        const totalDebt = data.loans.reduce((s, l) => s + l.balanceKop, 0);
+        const netWorth = totalAssets - totalDebt;
+        const curMonth = todayISO().slice(0, 7);
+        const prevD = new Date(); prevD.setMonth(prevD.getMonth() - 1);
+        const prevMonth = prevD.toISOString().slice(0, 7);
+
+        const now = new Date();
+        const start = new Date(now);
+        if (period === 'week') start.setDate(now.getDate() - 7);
+        else if (period === 'month') start.setDate(1);
+        else if (period === 'quarter') start.setMonth(now.getMonth() - 3);
+        else if (period === 'year') start.setFullYear(now.getFullYear() - 1);
+        else start.setFullYear(2000);
+        const startISO = start.toISOString().slice(0, 10);
+
+        const periodTx = data.transactions.filter(t => t.date >= startISO && t.type !== 'transfer');
+        const monthIncome = data.transactions.filter(t => t.date.startsWith(curMonth) && t.type === 'income').reduce((s, t) => s + t.amountKop, 0);
+        const monthExpense = data.transactions.filter(t => t.date.startsWith(curMonth) && t.type === 'expense').reduce((s, t) => s + t.amountKop, 0);
+        const prevExpense = data.transactions.filter(t => t.date.startsWith(prevMonth) && t.type === 'expense').reduce((s, t) => s + t.amountKop, 0);
+        const freeCashFlow = monthIncome - monthExpense;
+        const savingsRate = monthIncome > 0 ? Math.round((freeCashFlow / monthIncome) * 100) : 0;
+
+        const catMap = {};
+        periodTx.filter(t => t.type === 'expense').forEach(t => { catMap[t.category] = (catMap[t.category] || 0) + t.amountKop; });
+        const expByCat = Object.entries(catMap).map(([name, kop]) => ({ name, value: Math.round(kop / 100), kop })).sort((a, b) => b.kop - a.kop);
+
+        const series = [];
+        for (let i = 5; i >= 0; i--) {
+          const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+          const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+          const inc = data.transactions.filter(t => t.date.startsWith(key) && t.type === 'income').reduce((s, t) => s + t.amountKop, 0);
+          const exp = data.transactions.filter(t => t.date.startsWith(key) && t.type === 'expense').reduce((s, t) => s + t.amountKop, 0);
+          series.push({ label: d.toLocaleDateString('ru-RU', { month: 'short' }), inc: Math.round(inc / 100), exp: Math.round(exp / 100) });
+        }
+
+        const avgExp = monthExpense || prevExpense || 0;
+        const emergencyMonths = avgExp > 0 ? (savingsTotal / avgExp).toFixed(1) : '—';
+        return { accountsTotal, savingsTotal, totalAssets, totalDebt, netWorth, curMonth, prevMonth, monthIncome, monthExpense, freeCashFlow, savingsRate, expByCat, series, emergencyMonths };
+      }, [data, period]);
+
+      const addTx = (e) => {
+        e.preventDefault();
+        const amountKop = toKopecks(txForm.amount);
+        if (amountKop <= 0) return notify('Введите сумму больше 0', 'err');
+        const tx = {
+          id: uid(), type: txForm.type, amountKop, date: txForm.date,
+          category: txForm.type === 'transfer' ? 'Перевод' : txForm.category,
+          accountId: txForm.accountId, toAccountId: txForm.type === 'transfer' ? txForm.toAccountId : null,
+          comment: txForm.comment, recurring: txForm.recurring,
+        };
+        const accounts = data.accounts.map(a => {
+          if (tx.type === 'income' && a.id === tx.accountId) return { ...a, balanceKop: a.balanceKop + amountKop };
+          if (tx.type === 'expense' && a.id === tx.accountId) return { ...a, balanceKop: a.balanceKop - amountKop };
+          if (tx.type === 'transfer') {
+            if (a.id === tx.accountId) return { ...a, balanceKop: a.balanceKop - amountKop };
+            if (a.id === tx.toAccountId) return { ...a, balanceKop: a.balanceKop + amountKop };
+          }
+          return a;
+        });
+        setData(prev => ({ ...prev, accounts, transactions: [tx, ...prev.transactions] }));
+        setTxForm({ ...txForm, amount: '', comment: '' });
+        notify('Операция сохранена');
+      };
+
+      const download = (content, name, mime) => {
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = name; a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      const exportCSV = () => {
+        const rows = [['Дата', 'Тип', 'Категория', 'Сумма', 'Комментарий'].join(';')];
+        data.transactions.forEach(t => rows.push([t.date, t.type, t.category, fromKopecks(t.amountKop).toFixed(2), `"${t.comment || ''}"`].join(';')));
+        download('\uFEFF' + rows.join('\n'), `fincontrol-${todayISO()}.csv`, 'text/csv;charset=utf-8;');
+        notify('CSV выгружен');
+      };
+
+      const activeLoan = data.loans[0] || null;
+      const loanComp = useMemo(() => {
+        if (!activeLoan) return null;
+        const base = calculateLoanSchedule({ principalKop: activeLoan.balanceKop, annualRate: activeLoan.annualRate, termMonths: activeLoan.termMonths, startDate: activeLoan.startDate, paymentType: activeLoan.paymentType });
+        const extra = calculateLoanSchedule({ principalKop: activeLoan.balanceKop, annualRate: activeLoan.annualRate, termMonths: activeLoan.termMonths, startDate: activeLoan.startDate, paymentType: activeLoan.paymentType, extraPaymentKop: toKopecks(extraPay), extraMode });
+        return { base, extra, savedInterest: base.totalInterestKop - extra.totalInterestKop, savedMonths: base.actualMonths - extra.actualMonths };
+      }, [activeLoan, extraPay, extraMode]);
+
+      const proj = useMemo(() => calculateSavingsProjection({
+        initialKop: toKopecks(calcInit), monthlyAddKop: toKopecks(calcAdd),
+        annualRate: parseFloat(calcRate) || 0, months: Math.max(1, parseInt(calcMonths, 10) || 12)
+      }), [calcInit, calcAdd, calcRate, calcMonths]);
+
+      const recommendations = useMemo(() => {
+        const res = [];
+        if (data.transactions.length === 0) return [{ title: 'Недостаточно данных', text: 'Добавьте операции или нажмите «Демо-режим» на обзоре.' }];
+        if (metrics.freeCashFlow < 0) res.push({ title: 'Отрицательный денежный поток', text: `Расходы превышают доходы на ${fmtMoney(Math.abs(metrics.freeCashFlow))}.` });
+        else res.push({ title: `Норма сбережений: ${metrics.savingsRate}%`, text: metrics.savingsRate >= 20 ? 'Отличный уровень сбережений (≥ 20%).' : 'Рекомендуемый ориентир — откладывать от 20% дохода.' });
+        if (metrics.emergencyMonths !== '—') res.push({ title: `Подушка безопасности: ${metrics.emergencyMonths} мес.`, text: `Накоплений (${fmtMoney(metrics.savingsTotal)}) хватит примерно на ${metrics.emergencyMonths} мес.` });
+        if (loanComp && loanComp.savedInterest > 0) res.push({ title: 'Досрочное погашение кредита', text: `Доп. платёж сэкономит ${fmtMoney(loanComp.savedInterest)} процентов и сократит срок на ${loanComp.savedMonths} мес.` });
+        return res;
+      }, [data.transactions.length, metrics, loanComp]);
+
+      const barChartData = useMemo(() => ({
+        labels: metrics.series.map(s => s.label),
+        datasets: [
+          { label: 'Доходы', data: metrics.series.map(s => s.inc), backgroundColor: '#10b981', borderRadius: 6 },
+          { label: 'Расходы', data: metrics.series.map(s => s.exp), backgroundColor: '#ef4444', borderRadius: 6 },
+        ]
+      }), [metrics.series]);
+
+      const pieChartData = useMemo(() => ({
+        labels: metrics.expByCat.slice(0, 6).map(c => c.name),
+        datasets: [{
+          data: metrics.expByCat.slice(0, 6).map(c => c.value),
+          backgroundColor: ['#10b981', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899'],
+        }]
+      }), [metrics.expByCat]);
+
+      const filteredTx = data.transactions
+        .filter(t => txFilter === 'all' || t.type === txFilter)
+        .filter(t => !txSearch || (t.category + ' ' + (t.comment || '')).toLowerCase().includes(txSearch.toLowerCase()));
+
+      return (
+        <div className="min-h-screen flex flex-col lg:flex-row">
+          {/* Desktop Sidebar */}
+          <aside className="hidden lg:flex flex-col w-64 shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 p-4 sticky top-0 h-screen">
+            <div className="flex items-center gap-2.5 px-2 mb-6">
+              <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-bold">₽</div>
+              <div>
+                <div className="font-bold text-sm">Финансы под контролем</div>
+                <div className="text-[11px] text-emerald-600 font-medium">Local-First • HTML</div>
+              </div>
+            </div>
+            <nav className="flex-1 space-y-1">
+              {NAV.map(n => (
+                <button key={n.id} onClick={() => setTab(n.id)}
+                  className={`w-full text-left px-3 py-2.5 rounded-xl text-sm font-medium ${tab === n.id ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'}`}>
+                  {n.label}
+                </button>
+              ))}
+            </nav>
+            <Button variant="outline" size="sm" onClick={() => setDark(!dark)}>{dark ? 'Светлая тема' : 'Тёмная тема'}</Button>
+          </aside>
+
+          {/* Mobile Header */}
+          <header className="lg:hidden sticky top-0 z-30 flex items-center justify-between px-4 py-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800">
+            <div className="font-bold text-sm truncate">₽ Финансы под контролем</div>
+            <div className="flex gap-2 shrink-0">
+              <button onClick={() => setDark(!dark)} className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">{dark ? '☀' : '☾'}</button>
+              <button onClick={() => setMenuOpen(!menuOpen)} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium">Меню</button>
+            </div>
+          </header>
+
+          {menuOpen && (
+            <div className="lg:hidden fixed inset-0 z-50 bg-slate-950/60 flex justify-end" onClick={() => setMenuOpen(false)}>
+              <div className="w-64 bg-white dark:bg-slate-900 h-full p-4 space-y-1" onClick={e => e.stopPropagation()}>
+                {NAV.map(n => (
+                  <button key={n.id} onClick={() => { setTab(n.id); setMenuOpen(false); }}
+                    className={`w-full text-left px-3 py-2.5 rounded-xl text-sm font-medium ${tab === n.id ? 'bg-emerald-50 text-emerald-700' : ''}`}>
+                    {n.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Content */}
+          <main className="flex-1 p-3 sm:p-6 lg:p-8 pb-24 lg:pb-8 max-w-6xl w-full mx-auto space-y-6">
+            {data.isDemo && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
+                <span>Демонстрационный режим. Все данные хранятся локально в IndexedDB.</span>
+                <button onClick={() => setData(EMPTY_STATE)} className="underline font-semibold">Очистить</button>
+              </div>
+            )}
+
+            {tab === 'dashboard' && (
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h1 className="text-xl sm:text-2xl font-bold">Финансовый обзор</h1>
+                    <p className="text-xs sm:text-sm text-slate-500">Автономный расчёт на устройстве</p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[['week', 'Неделя'], ['month', 'Месяц'], ['quarter', 'Квартал'], ['year', 'Год'], ['all', 'Всё']].map(([id, l]) => (
+                      <button key={id} onClick={() => setPeriod(id)} className={`px-3 py-1.5 rounded-xl text-xs font-medium ${period === id ? 'bg-emerald-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800'}`}>{l}</button>
+                    ))}
+                    {data.transactions.length === 0 && <Button size="sm" variant="secondary" onClick={() => { setData(createDemoState()); notify('Демо-данные загружены'); }}>Демо-режим</Button>}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 tabular-nums">
+                  <Card className="p-4"><div className="text-xs text-slate-500">Чистый капитал</div><div className="text-xl font-bold mt-1">{fmtMoney(metrics.netWorth)}</div></Card>
+                  <Card className="p-4"><div className="text-xs text-slate-500">Все активы</div><div className="text-xl font-bold text-emerald-600 mt-1">{fmtMoney(metrics.totalAssets)}</div></Card>
+                  <Card className="p-4"><div className="text-xs text-slate-500">Все долги</div><div className="text-xl font-bold text-rose-600 mt-1">{fmtMoney(metrics.totalDebt)}</div></Card>
+                  <Card className="p-4"><div className="text-xs text-slate-500">Свободный поток (мес.)</div><div className="text-xl font-bold mt-1">{fmtMoney(metrics.freeCashFlow, true)}</div></Card>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                  <Card className="p-4 lg:col-span-2">
+                    <div className="font-semibold mb-3">Доходы и расходы (6 мес.)</div>
+                    <div className="h-64"><ChartCanvas type="bar" data={barChartData} /></div>
+                  </Card>
+                  <Card className="p-4">
+                    <div className="font-semibold mb-3">Структура расходов</div>
+                    <div className="h-64"><ChartCanvas type="doughnut" data={pieChartData} /></div>
+                  </Card>
+                </div>
+              </div>
+            )}
+
+            {tab === 'transactions' && (
+              <div className="space-y-6">
+                <h1 className="text-xl sm:text-2xl font-bold">Операции и переводы</h1>
+                <Card className="p-4">
+                  <form onSubmit={addTx} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+                    <Select label="Тип" value={txForm.type} onChange={e => setTxForm({ ...txForm, type: e.target.value })}>
+                      <option value="expense">Расход</option>
+                      <option value="income">Доход</option>
+                      <option value="transfer">Перевод</option>
+                    </Select>
+                    <Input label="Сумма (₽)" type="number" step="0.01" required value={txForm.amount} onChange={e => setTxForm({ ...txForm, amount: e.target.value })} />
+                    <Input label="Дата" type="date" required value={txForm.date} onChange={e => setTxForm({ ...txForm, date: e.target.value })} />
+                    {txForm.type !== 'transfer' ? (
+                      <Select label="Категория" value={txForm.category} onChange={e => setTxForm({ ...txForm, category: e.target.value })}>
+                        {(txForm.type === 'income' ? data.categories.income : data.categories.expense).map(c => <option key={c} value={c}>{c}</option>)}
+                      </Select>
+                    ) : (
+                      <Select label="На счёт" value={txForm.toAccountId} onChange={e => setTxForm({ ...txForm, toAccountId: e.target.value })}>
+                        {data.accounts.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                      </Select>
+                    )}
+                    <Input label="Комментарий" value={txForm.comment} onChange={e => setTxForm({ ...txForm, comment: e.target.value })} />
+                    <Button type="submit">Добавить</Button>
+                  </form>
+                </Card>
+
+                <div className="flex flex-wrap gap-2">
+                  <input value={txSearch} onChange={e => setTxSearch(e.target.value)} placeholder="Поиск..." className="flex-1 min-w-[180px] px-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900" />
+                  {[['all', 'Все'], ['income', 'Доходы'], ['expense', 'Расходы'], ['transfer', 'Переводы']].map(([id, l]) => (
+                    <button key={id} onClick={() => setTxFilter(id)} className={`px-3 py-2 rounded-xl text-xs font-medium ${txFilter === id ? 'bg-emerald-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800'}`}>{l}</button>
+                  ))}
+                </div>
+
+                <Card className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredTx.length === 0 ? <div className="p-8 text-center text-sm text-slate-400">Операций нет</div> : filteredTx.map(t => (
+                    <div key={t.id} className="p-4 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-medium text-sm truncate">{t.category} {t.comment ? `• ${t.comment}` : ''}</div>
+                        <div className="text-xs text-slate-500">{formatDateRU(t.date)}</div>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                        <span className={`font-semibold text-sm ${t.type === 'income' ? 'text-emerald-600' : t.type === 'expense' ? 'text-rose-600' : 'text-blue-600'}`}>
+                          {t.type === 'income' ? '+' : t.type === 'expense' ? '−' : '⇄'} {fmtMoney(t.amountKop)}
+                        </span>
+                        <button onClick={() => setData(prev => ({ ...prev, transactions: prev.transactions.filter(x => x.id !== t.id) }))} className="text-xs text-rose-500">✕</button>
+                      </div>
+                    </div>
+                  ))}
+                </Card>
+              </div>
+            )}
+
+            {tab === 'loans' && (
+              <div className="space-y-6">
+                <h1 className="text-xl sm:text-2xl font-bold">Кредиты и досрочное погашение</h1>
+                <Card className="p-4">
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    const bal = toKopecks(loanForm.balance);
+                    if (bal <= 0) return;
+                    setData(prev => ({ ...prev, loans: [...prev.loans, { id: uid(), name: loanForm.name, bank: loanForm.bank || 'Банк', initialAmountKop: bal, balanceKop: bal, annualRate: parseFloat(loanForm.rate) || 0, termMonths: parseInt(loanForm.term, 10) || 12, startDate: todayISO(), nextPaymentDate: addMonthsISO(todayISO(), 1), paymentType: loanForm.paymentType }] }));
+                    setLoanForm({ name: '', bank: '', balance: '', rate: '15', term: '36', paymentType: 'annuity' });
+                    notify('Кредит добавлен');
+                  }} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+                    <Input label="Название" required value={loanForm.name} onChange={e => setLoanForm({ ...loanForm, name: e.target.value })} />
+                    <Input label="Банк" value={loanForm.bank} onChange={e => setLoanForm({ ...loanForm, bank: e.target.value })} />
+                    <Input label="Остаток (₽)" type="number" required value={loanForm.balance} onChange={e => setLoanForm({ ...loanForm, balance: e.target.value })} />
+                    <Input label="Ставка %" type="number" step="0.1" value={loanForm.rate} onChange={e => setLoanForm({ ...loanForm, rate: e.target.value })} />
+                    <Input label="Срок (мес.)" type="number" value={loanForm.term} onChange={e => setLoanForm({ ...loanForm, term: e.target.value })} />
+                    <Button type="submit">Добавить</Button>
+                  </form>
+                </Card>
+
+                {activeLoan && loanComp && (
+                  <Card className="p-5 space-y-4">
+                    <div className="font-semibold">Калькулятор досрочного погашения: {activeLoan.name}</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <Input label="Доп. платёж / мес (₽)" type="number" value={extraPay} onChange={e => setExtraPay(e.target.value)} />
+                      <Select label="Сценарий" value={extraMode} onChange={e => setExtraMode(e.target.value)}>
+                        <option value="reduce_term">Уменьшение срока</option>
+                        <option value="reduce_payment">Уменьшение платежа</option>
+                      </Select>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60"><div className="text-xs text-slate-500">Срок (базовый → новый)</div><div className="font-bold">{loanComp.base.actualMonths} → {loanComp.extra.actualMonths} мес.</div></div>
+                      <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40"><div className="text-xs text-emerald-700">Экономия %</div><div className="font-bold text-emerald-600">{fmtMoney(loanComp.savedInterest)}</div></div>
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60"><div className="text-xs text-slate-500">Платёж / мес</div><div className="font-bold">{fmtMoney(loanComp.base.monthlyPaymentKop)}</div></div>
+                    </div>
+                  </Card>
+                )}
+              </div>
+            )}
+
+            {tab === 'savings' && (
+              <div className="space-y-6">
+                <h1 className="text-xl sm:text-2xl font-bold">Накопления и калькулятор процентов</h1>
+                <Card className="p-4">
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    setData(prev => ({ ...prev, savings: [...prev.savings, { id: uid(), name: savForm.name, bank: savForm.bank || 'Банк', balanceKop: toKopecks(savForm.balance), annualRate: parseFloat(savForm.rate) || 0, capitalization: 'monthly' }] }));
+                    setSavForm({ name: '', bank: '', balance: '', rate: '16' });
+                    notify('Счёт добавлен');
+                  }} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                    <Input label="Название" required value={savForm.name} onChange={e => setSavForm({ ...savForm, name: e.target.value })} />
+                    <Input label="Баланс (₽)" type="number" required value={savForm.balance} onChange={e => setSavForm({ ...savForm, balance: e.target.value })} />
+                    <Input label="Ставка %" type="number" step="0.1" value={savForm.rate} onChange={e => setSavForm({ ...savForm, rate: e.target.value })} />
+                    <Button type="submit">Добавить</Button>
+                  </form>
+                </Card>
+
+                <Card className="p-5 space-y-4">
+                  <div className="font-semibold">Калькулятор будущих накоплений</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <Input label="Старт (₽)" type="number" value={calcInit} onChange={e => setCalcInit(e.target.value)} />
+                    <Input label="Взнос / мес (₽)" type="number" value={calcAdd} onChange={e => setCalcAdd(e.target.value)} />
+                    <Input label="Ставка %" type="number" value={calcRate} onChange={e => setCalcRate(e.target.value)} />
+                    <Input label="Срок (мес.)" type="number" value={calcMonths} onChange={e => setCalcMonths(e.target.value)} />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 tabular-nums">
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60"><div className="text-xs text-slate-500">Итого</div><div className="font-bold">{fmtMoney(proj.finalBalanceKop)}</div></div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60"><div className="text-xs text-slate-500">Вложения</div><div className="font-bold">{fmtMoney(proj.totalContributedKop)}</div></div>
+                    <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40"><div className="text-xs text-emerald-700">Проценты</div><div className="font-bold text-emerald-600">+{fmtMoney(proj.totalInterestKop)}</div></div>
+                  </div>
+                </Card>
+              </div>
+            )}
+
+            {tab === 'budgets' && (
+              <div className="space-y-6">
+                <h1 className="text-xl sm:text-2xl font-bold">Бюджеты</h1>
+                <Card className="p-4">
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    const lim = toKopecks(bLimit);
+                    if (lim <= 0) return;
+                    setData(prev => ({ ...prev, budgets: [...prev.budgets.filter(b => b.category !== bCat), { id: uid(), category: bCat, limitKop: lim }] }));
+                    setBLimit('');
+                  }} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                    <Select label="Категория" value={bCat} onChange={e => setBCat(e.target.value)}>{data.categories.expense.map(c => <option key={c} value={c}>{c}</option>)}</Select>
+                    <Input label="Лимит / мес (₽)" type="number" required value={bLimit} onChange={e => setBLimit(e.target.value)} />
+                    <Button type="submit">Сохранить</Button>
+                  </form>
+                </Card>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {data.budgets.map(b => {
+                    const spent = data.transactions.filter(t => t.type === 'expense' && t.category === b.category && t.date.startsWith(metrics.curMonth)).reduce((s, t) => s + t.amountKop, 0);
+                    const pct = Math.min(100, Math.round((spent / Math.max(1, b.limitKop)) * 100));
+                    return (
+                      <Card key={b.id} className="p-4">
+                        <div className="flex justify-between text-sm font-medium mb-2"><span>{b.category}</span><span>{pct}%</span></div>
+                        <div className="h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden"><div className={`h-full ${spent > b.limitKop ? 'bg-rose-500' : 'bg-emerald-500'}`} style={{ width: `${pct}%` }} /></div>
+                        <div className="text-xs text-slate-500 mt-2">{fmtMoney(spent)} из {fmtMoney(b.limitKop)}</div>
+                      </Card>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {tab === 'goals' && (
+              <div className="space-y-6">
+                <h1 className="text-xl sm:text-2xl font-bold">Финансовые цели</h1>
+                <Card className="p-4">
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    setData(prev => ({ ...prev, goals: [...prev.goals, { id: uid(), name: goalForm.name, targetKop: toKopecks(goalForm.target), currentKop: toKopecks(goalForm.current), targetDate: goalForm.date }] }));
+                    setGoalForm({ name: '', target: '', current: '0', date: addMonthsISO(todayISO(), 12) });
+                  }} className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
+                    <Input label="Цель" required value={goalForm.name} onChange={e => setGoalForm({ ...goalForm, name: e.target.value })} />
+                    <Input label="Сумма (₽)" type="number" required value={goalForm.target} onChange={e => setGoalForm({ ...goalForm, target: e.target.value })} />
+                    <Input label="Накоплено (₽)" type="number" value={goalForm.current} onChange={e => setGoalForm({ ...goalForm, current: e.target.value })} />
+                    <Input label="Дата" type="date" value={goalForm.date} onChange={e => setGoalForm({ ...goalForm, date: e.target.value })} />
+                    <Button type="submit">Добавить</Button>
+                  </form>
+                </Card>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {data.goals.map(g => {
+                    const pct = Math.min(100, Math.round((g.currentKop / Math.max(1, g.targetKop)) * 100));
+                    const need = Math.round(Math.max(0, g.targetKop - g.currentKop) / monthsDiff(todayISO(), g.targetDate));
+                    return (
+                      <Card key={g.id} className="p-4 space-y-2">
+                        <div className="flex justify-between font-medium text-sm"><span>{g.name}</span><span>{pct}%</span></div>
+                        <div className="h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden"><div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} /></div>
+                        <div className="text-xs text-slate-500">Нужно откладывать: <strong>{fmtMoney(need)} / мес.</strong></div>
+                      </Card>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {tab === 'analytics' && (
+              <div className="space-y-4">
+                <h1 className="text-xl sm:text-2xl font-bold">Локальная аналитика</h1>
+                {recommendations.map((r, i) => (
+                  <Card key={i} className="p-4"><div className="font-semibold text-sm">{r.title}</div><div className="text-sm text-slate-500 mt-1">{r.text}</div></Card>
+                ))}
+              </div>
+            )}
+
+            {tab === 'calendar' && (
+              <div className="space-y-4">
+                <h1 className="text-xl sm:text-2xl font-bold">Календарь финансов</h1>
+                <Card className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {data.loans.map(l => <div key={l.id} className="p-4 flex justify-between text-sm"><span>Платёж: {l.name}</span><span>{formatDateRU(l.nextPaymentDate)}</span></div>)}
+                  {data.goals.map(g => <div key={g.id} className="p-4 flex justify-between text-sm"><span>Цель: {g.name}</span><span>{formatDateRU(g.targetDate)}</span></div>)}
+                  {data.loans.length === 0 && data.goals.length === 0 && <div className="p-6 text-center text-sm text-slate-400">Нет запланированных событий</div>}
+                </Card>
+              </div>
+            )}
+
+            {tab === 'privacy' && (
+              <div className="space-y-6">
+                <h1 className="text-xl sm:text-2xl font-bold">Данные и защита</h1>
+                <Card className="p-5 space-y-4">
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" onClick={() => download(JSON.stringify(data, null, 2), `fincontrol-${todayISO()}.json`, 'application/json')}>Экспорт JSON</Button>
+                    <Button variant="outline" onClick={exportCSV}>Экспорт CSV</Button>
+                    <Button variant="secondary" onClick={() => fileRef.current?.click()}>Импорт JSON</Button>
+                    <input ref={fileRef} type="file" accept=".json" className="hidden" onChange={async (e) => {
+                      const f = e.target.files?.[0]; if (!f) return;
+                      try {
+                        const obj = JSON.parse(await f.text());
+                        const raw = obj.encrypted ? await decryptBackup(obj, pass) : JSON.stringify(obj);
+                        setData(JSON.parse(raw));
+                        notify('Данные восстановлены');
+                      } catch { notify('Ошибка импорта или пароля', 'err'); }
+                      e.target.value = '';
+                    }} />
+                  </div>
+                  <div className="flex flex-wrap gap-2 items-end">
+                    <Input label="Пароль AES-GCM" type="password" value={pass} onChange={e => setPass(e.target.value)} />
+                    <Button onClick={async () => {
+                      if (pass.length < 4) return notify('Пароль от 4 символов', 'err');
+                      download(await encryptBackup(JSON.stringify(data), pass), `fincontrol-enc-${todayISO()}.json`, 'application/json');
+                      notify('Зашифрованный бэкап создан');
+                    }}>Зашифровать бэкап</Button>
+                  </div>
+                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+                    {wipeStep === 0 ? (
+                      <Button variant="danger" onClick={() => setWipeStep(1)}>Удалить все данные</Button>
+                    ) : (
+                      <div className="flex gap-2">
+                        <Button variant="danger" onClick={() => { setData(EMPTY_STATE); setWipeStep(0); notify('База очищена'); }}>Подтвердить удаление</Button>
+                        <Button variant="secondary" onClick={() => setWipeStep(0)}>Отмена</Button>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              </div>
+            )}
+          </main>
+
+          {/* Mobile Bottom Nav */}
+          <nav className="lg:hidden fixed bottom-0 left-0 right-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 py-1.5 z-30">
+            {NAV.slice(0, 4).map(n => (
+              <button key={n.id} onClick={() => setTab(n.id)} className={`py-1 text-[11px] font-medium truncate ${tab === n.id ? 'text-emerald-600' : 'text-slate-500'}`}>{n.label}</button>
+            ))}
+            <button onClick={() => setMenuOpen(true)} className="py-1 text-[11px] font-medium text-slate-500">Ещё</button>
+          </nav>
+
+          {toast && (
+            <div className={`fixed bottom-20 lg:bottom-6 right-4 z-50 px-4 py-2.5 rounded-xl text-white text-sm font-medium shadow-lg ${toast.type === 'err' ? 'bg-rose-600' : 'bg-emerald-600'}`}>
+              {toast.text}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
